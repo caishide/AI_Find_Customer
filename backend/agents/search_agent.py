@@ -143,12 +143,55 @@ _REGION_GEO: dict[str, dict[str, str]] = {
 }
 
 
+def _build_iso_geo_index() -> dict[str, dict[str, str]]:
+    """Reverse index from ISO-2 country codes to region params.
+
+    The table above is keyed by full English names ("usa", "germany"), but the
+    hunt API accepts whatever the caller sends -- in practice ISO-2 codes
+    ("US", "CA", "DE"), which produced Serper 400s because the lookup missed
+    and no geo params were sent. Every entry carries its ISO-2 code in "gl",
+    so the index is derived from the table itself instead of being maintained
+    by hand: no second list to forget to update.
+    """
+    index: dict[str, dict[str, str]] = {}
+    for params in _REGION_GEO.values():
+        code = params.get("gl", "").strip().lower()
+        # First writer wins: country entries are declared before the
+        # composite regions ("europe", "north america"), so "de" resolves to
+        # Germany rather than to the European composite.
+        if code and code not in index:
+            index[code] = params
+    return index
+
+
+_ISO_GEO = _build_iso_geo_index()
+
+
+def _normalize_region_key(region: str) -> str:
+    """Normalize a region token for table lookup.
+
+    Underscores and hyphens become spaces ("north_america" -> "north america"),
+    because the table is keyed with spaces.
+    """
+    key = region.strip().lower().replace("_", " ").replace("-", " ")
+    return " ".join(key.split())
+
+
 def _resolve_geo_params(target_regions: list[str]) -> dict[str, str]:
-    """Convert target_regions list to Serper gl/hl params using first match."""
+    """Convert target_regions list to Serper gl/hl params using first match.
+
+    Accepts full names ("United States"), ISO-2 codes ("US") and the
+    underscore/hyphen variants of composite regions.
+    """
     for region in target_regions:
-        key = region.strip().lower()
+        key = _normalize_region_key(region)
+        if not key:
+            continue
         if key in _REGION_GEO:
             return _REGION_GEO[key]
+        if key in _ISO_GEO:
+            return _ISO_GEO[key]
+        logger.warning("Unrecognized region %r -- searching globally", region)
     return {}
 
 
