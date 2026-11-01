@@ -121,6 +121,20 @@ class Settings(BaseSettings):
     serper_api_key: str = ""
     tavily_api_key: str = ""      # supports multiple keys: "key1,key2"
     jina_api_key: str = ""
+    brave_api_key: str = ""       # https://brave.com/search/api — free 2,000 q/mo
+    exa_api_key: str = ""         # https://dashboard.exa.ai — 0 free credits/mo; multi-key: "key1,key2"
+    firecrawl_api_key: str = ""   # https://firecrawl.dev — 1,000 credits/mo per account; multi-key: "key1,key2"
+    youcom_api_key: str = ""      # https://you.com — You.com search API
+
+    # --- Treg (https://treg.to) — one token, 4000+ routed provider tools ---
+    treg_api_key: str = ""                    # team token; empty = disabled (legacy MX-only checks)
+    treg_base_url: str = "https://treg.to"
+    treg_email_verify_max_cost: float = 0.01  # USD ceiling per routed verify call
+    treg_email_verify_strict: bool = False    # True: only "valid" is deliverable; False: keep catch-all/unknown, drop "invalid"
+    treg_web_search_max_cost: float = 0.01    # USD ceiling per routed web-search call
+    treg_web_search_fallback: bool = True     # route empty-keyword web queries through treg when local channels come up dry
+    treg_people_search_max_cost: float = 0.02 # USD ceiling per routed people-search call
+    treg_people_search_limit: int = 5         # rows per people-search call — THE price dial (most providers bill per row)
 
     # --- Email ---
     email_provider_type: str = "smtp"
