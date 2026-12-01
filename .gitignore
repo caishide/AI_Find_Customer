@@ -5,8 +5,17 @@
 # ── Secrets / Environment ────────────────────────────────────
 .env
 .env.local
+.env.bak*
+.env.*.bak*
 .env.*.local
 *.secret
+
+# ── Local backups ─────────────────────────────────────────────
+# Ad-hoc copies taken before risky edits. They are working copies, not
+# history — git already records the real versions.
+*.bak
+*.bak-*
+*.db.bak-*
 
 # ── Python ──────────────────────────────────────────────────
 __pycache__/

@@ -87,6 +87,17 @@ class SettingsPayload(BaseModel):
     email_template_max_send_count: str = ""
     email_template_underperforming_min_assigned: str = ""
     email_template_underperforming_min_reply_rate: str = ""
+    email_reply_auto_response_enabled: str = ""
+    email_reply_auto_response_min_confidence: str = ""
+    email_reply_auto_response_daily_limit: str = ""
+    email_reply_auto_response_since: str = ""
+    email_booking_enabled: str = ""
+    email_booking_url: str = ""
+    email_booking_provider: str = ""
+    email_booking_label: str = ""
+    email_booking_duration_minutes: str = ""
+    email_booking_sync_enabled: str = ""
+    email_booking_sync_interval_seconds: str = ""
     automation_feishu_webhook_url: str = ""
     automation_summary_enabled: str = ""
     automation_summary_interval_seconds: str = ""
@@ -237,6 +248,17 @@ async def save_settings(payload: SettingsPayload):
         "email_template_max_send_count": "EMAIL_TEMPLATE_MAX_SEND_COUNT",
         "email_template_underperforming_min_assigned": "EMAIL_TEMPLATE_UNDERPERFORMING_MIN_ASSIGNED",
         "email_template_underperforming_min_reply_rate": "EMAIL_TEMPLATE_UNDERPERFORMING_MIN_REPLY_RATE",
+        "email_reply_auto_response_enabled": "EMAIL_REPLY_AUTO_RESPONSE_ENABLED",
+        "email_reply_auto_response_min_confidence": "EMAIL_REPLY_AUTO_RESPONSE_MIN_CONFIDENCE",
+        "email_reply_auto_response_daily_limit": "EMAIL_REPLY_AUTO_RESPONSE_DAILY_LIMIT",
+        "email_reply_auto_response_since": "EMAIL_REPLY_AUTO_RESPONSE_SINCE",
+        "email_booking_enabled": "EMAIL_BOOKING_ENABLED",
+        "email_booking_url": "EMAIL_BOOKING_URL",
+        "email_booking_provider": "EMAIL_BOOKING_PROVIDER",
+        "email_booking_label": "EMAIL_BOOKING_LABEL",
+        "email_booking_duration_minutes": "EMAIL_BOOKING_DURATION_MINUTES",
+        "email_booking_sync_enabled": "EMAIL_BOOKING_SYNC_ENABLED",
+        "email_booking_sync_interval_seconds": "EMAIL_BOOKING_SYNC_INTERVAL_SECONDS",
         "automation_feishu_webhook_url": "AUTOMATION_FEISHU_WEBHOOK_URL",
         "automation_summary_enabled": "AUTOMATION_SUMMARY_ENABLED",
         "automation_summary_interval_seconds": "AUTOMATION_SUMMARY_INTERVAL_SECONDS",

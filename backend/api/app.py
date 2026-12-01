@@ -49,8 +49,15 @@ from automation.notifier import (
 )
 from automation.runtime import update_worker_state
 from config.settings import get_settings
-from emailing.readiness import ensure_imap_tested, ensure_smtp_tested
+from emailing.readiness import (
+    ensure_imap_tested,
+    ensure_smtp_tested,
+    imap_test_readiness,
+    smtp_readiness,
+)
 from emailing.reply_detector import run_reply_detection_once
+from emailing.reply_response_runner import run_reply_response_once
+from emailing.calcom_sync import calcom_api_key, sync_all_bookings
 from emailing.scheduler import run_scheduler_once
 from emailing.store import EmailStore
 from scripts.headless_worker import JobCancelledError, _campaign_name
@@ -481,13 +488,32 @@ async def _automation_consumer_loop() -> None:
 
 
 async def _email_scheduler_loop() -> None:
-    """Poll pending email jobs and dispatch due messages."""
+    """Poll pending email jobs and dispatch due messages.
+
+    Like the reply loop, an unconfigured SMTP is a configuration state and
+    does not fix itself by retrying — warn once instead of every 60s.
+    """
+    warned = False
     while True:
         try:
             settings = get_settings()
             if not bool(settings.email_auto_send_enabled):
                 await asyncio.sleep(60)
                 continue
+            status = smtp_readiness(settings)
+            if not status["ready"]:
+                if not warned:
+                    logger.warning(
+                        "[EmailScheduler] auto-send is enabled but SMTP is not "
+                        "configured — skipping dispatch until it is: %s",
+                        status.get("message"),
+                    )
+                    warned = True
+                await asyncio.sleep(300)
+                continue
+            if warned:
+                logger.info("[EmailScheduler] SMTP is now configured — resuming dispatch")
+                warned = False
             ensure_smtp_tested(settings)
             store = EmailStore(settings.email_db_path)
             store.init_db()
@@ -502,13 +528,35 @@ async def _email_scheduler_loop() -> None:
 
 
 async def _email_reply_loop() -> None:
-    """Poll inbox for replies and stop follow-up sequences."""
+    """Poll inbox for replies and stop follow-up sequences.
+
+    An unverified IMAP is a configuration state, not a per-iteration fault:
+    it does not fix itself by retrying, so raising it every 60s only buried
+    real errors under thousands of identical tracebacks. Log it once, then
+    stay quiet until the config changes.
+    """
+    warned = False
     while True:
         try:
             settings = get_settings()
             if not bool(settings.email_reply_detection_enabled):
                 await asyncio.sleep(max(30, int(settings.email_reply_check_interval_seconds)))
                 continue
+            status = imap_test_readiness(settings)
+            if not status["ready"]:
+                if not warned:
+                    logger.warning(
+                        "[EmailReply] reply detection is enabled but IMAP is not "
+                        "verified yet — skipping detection until IMAP is tested "
+                        "in Settings: %s",
+                        status.get("message"),
+                    )
+                    warned = True
+                await asyncio.sleep(max(300, int(settings.email_reply_check_interval_seconds)))
+                continue
+            if warned:
+                logger.info("[EmailReply] IMAP is now verified — resuming reply detection")
+                warned = False
             ensure_imap_tested(settings)
             store = EmailStore(settings.email_db_path)
             store.init_db()
@@ -517,11 +565,67 @@ async def _email_reply_loop() -> None:
                 result = await run_reply_detection_once(store, account)
                 if result["matched"]:
                     logger.info("[EmailReply] checked=%s matched=%s skipped=%s", result["checked"], result["matched"], result["skipped"])
+                if bool(settings.email_reply_auto_response_enabled):
+                    reply_result = await run_reply_response_once(store, account)
+                    if reply_result.get("answered") or reply_result.get("drafted") or reply_result.get("failed"):
+                        logger.info(
+                            "[ReplyResponse] answered=%s drafted=%s failed=%s skipped=%s",
+                            reply_result.get("answered"),
+                            reply_result.get("drafted"),
+                            reply_result.get("failed"),
+                            reply_result.get("skipped"),
+                        )
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("[EmailReply] polling iteration failed")
         await asyncio.sleep(max(30, int(settings.email_reply_check_interval_seconds)))
+
+
+async def _calcom_sync_loop() -> None:
+    """Pull Cal.com bookings into Twenty.
+
+    Polling, not webhooks: Cal.com can only POST booking events to a
+    publicly reachable URL and this host has no public ingress, so a
+    webhook would never arrive. Polling the bookings API is the only
+    reliable option here.
+
+    The sync is idempotent (Cal.com's booking uid becomes the calendar
+    event's iCalUid), so a repeated run cannot create duplicates.
+    """
+    warned = False
+    while True:
+        try:
+            settings = get_settings()
+            if not bool(getattr(settings, "email_booking_sync_enabled", False)):
+                await asyncio.sleep(300)
+                continue
+            if not calcom_api_key():
+                if not warned:
+                    logger.warning("[CalSync] booking sync is enabled but EMAIL_CALCOM_API_KEY is missing")
+                    warned = True
+                await asyncio.sleep(300)
+                continue
+            if warned:
+                logger.info("[CalSync] Cal.com API key present — resuming booking sync")
+                warned = False
+
+            summary = await asyncio.to_thread(sync_all_bookings)
+            if summary.get("synced") or summary.get("failed"):
+                logger.info(
+                    "[CalSync] fetched=%s synced=%s skipped=%s failed=%s",
+                    summary.get("fetched"),
+                    summary.get("synced"),
+                    summary.get("skipped"),
+                    summary.get("failed"),
+                )
+            if summary.get("error"):
+                logger.warning("[CalSync] fetch failed: %s", summary.get("error"))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[CalSync] sync iteration failed")
+        await asyncio.sleep(max(60, int(getattr(get_settings(), "email_booking_sync_interval_seconds", 300))))
 
 
 async def _automation_notify_loop() -> None:
@@ -654,6 +758,7 @@ async def lifespan(app: FastAPI):
     app.state.settings = settings
     app.state.email_scheduler_task = None
     app.state.email_reply_task = None
+    app.state.calcom_sync_task = None
     app.state.automation_notify_task = None
     app.state.automation_consumer_task = None
     app.state.template_seed_task = None
@@ -671,6 +776,8 @@ async def lifespan(app: FastAPI):
     logger.info("[EmailScheduler] background loop started")
     app.state.email_reply_task = asyncio.create_task(_email_reply_loop())
     logger.info("[EmailReply] background loop started")
+    app.state.calcom_sync_task = asyncio.create_task(_calcom_sync_loop())
+    logger.info("[CalSync] background loop started")
     app.state.automation_notify_task = asyncio.create_task(_automation_notify_loop())
     logger.info("[AutomationNotify] background loop started")
     app.state.template_seed_task = asyncio.create_task(_template_seed_prewarm_loop())
@@ -696,6 +803,12 @@ async def lifespan(app: FastAPI):
             with suppress(asyncio.CancelledError):
                 await reply_task
             logger.info("[EmailReply] background loop stopped")
+        calcom_task = getattr(app.state, "calcom_sync_task", None)
+        if calcom_task:
+            calcom_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await calcom_task
+            logger.info("[CalSync] background loop stopped")
         template_seed_task = getattr(app.state, "template_seed_task", None)
         if template_seed_task:
             template_seed_task.cancel()

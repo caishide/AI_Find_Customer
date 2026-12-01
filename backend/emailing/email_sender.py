@@ -21,6 +21,8 @@ def _send_via_smtp_sync(
     body_text: str,
     reply_to: str | None = None,
     thread_key: str | None = None,
+    in_reply_to: str | None = None,
+    references: str | None = None,
 ) -> dict[str, Any]:
     msg = EmailMessage()
     msg["From"] = email.utils.formataddr((account.get("from_name", ""), account.get("from_email", "")))
@@ -31,6 +33,14 @@ def _send_via_smtp_sync(
     message_id = f"<{uuid4()}@{(account.get('from_email') or 'localhost').split('@')[-1] or 'localhost'}>"
     msg["Message-ID"] = message_id
     msg["Date"] = email.utils.formatdate(localtime=True)
+    # Thread headers. Without In-Reply-To/References the customer's next
+    # reply has no anchor, so our reply-detection (which matches on those
+    # headers) would fall back to subject matching and break on any
+    # "Re:" churn. Set them whenever we know the message we are answering.
+    if in_reply_to:
+        msg["In-Reply-To"] = in_reply_to
+    if references:
+        msg["References"] = references
     msg.set_content(format_plaintext_email_body(body_text))
 
     host = str(account.get("smtp_host", "") or "").strip()
@@ -78,6 +88,8 @@ async def send_email(
     body_text: str,
     reply_to: str | None = None,
     thread_key: str | None = None,
+    in_reply_to: str | None = None,
+    references: str | None = None,
 ) -> dict[str, Any]:
     """Send one email via the configured provider."""
     if not to_email.strip():
@@ -102,6 +114,8 @@ async def send_email(
                 body_text=body_text,
                 reply_to=reply_to,
                 thread_key=thread_key,
+                in_reply_to=in_reply_to,
+                references=references,
             )
         return {
             "ok": False,
