@@ -120,6 +120,7 @@ class Settings(BaseSettings):
     # --- Search ---
     serper_api_key: str = ""
     tavily_api_key: str = ""      # supports multiple keys: "key1,key2"
+    youcom_api_key: str = ""       # supports multiple keys: "key1,key2"
     jina_api_key: str = ""
     brave_api_key: str = ""       # https://brave.com/search/api — free 2,000 q/mo
     exa_api_key: str = ""         # https://dashboard.exa.ai — 0 free credits/mo; multi-key: "key1,key2"
