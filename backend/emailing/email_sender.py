@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import email.utils
+import logging
 import smtplib
 import ssl
 from email.message import EmailMessage
 from typing import Any
 from uuid import uuid4
 
+from emailing.body_cleanup import clean_email_body
 from emailing.body_format import format_plaintext_email_body
+
+logger = logging.getLogger(__name__)
 
 
 def _send_via_smtp_sync(
@@ -41,7 +45,20 @@ def _send_via_smtp_sync(
         msg["In-Reply-To"] = in_reply_to
     if references:
         msg["References"] = references
-    msg.set_content(format_plaintext_email_body(body_text))
+    # A body that still carries template placeholders ("[Your Name]",
+    # "[Phone]") reads as an unfinished mail merge to the recipient.
+    # Clean it here — the sender is the one chokepoint every outbound
+    # path goes through, so nothing can slip past it.
+    cleaned_body, removed = clean_email_body(
+        body_text,
+        from_name=str(account.get("from_name", "") or ""),
+        from_email=str(account.get("from_email", "") or ""),
+    )
+    if removed:
+        logger.warning(
+            "[EmailSender] removed unfilled placeholders from body: %s", removed
+        )
+    msg.set_content(format_plaintext_email_body(cleaned_body))
 
     host = str(account.get("smtp_host", "") or "").strip()
     port = int(account.get("smtp_port", 587) or 587)
