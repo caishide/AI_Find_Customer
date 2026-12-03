@@ -80,7 +80,7 @@ class FakeSender:
         self.sent = []
         self.ok = ok
 
-    async def __call__(self, account, *, to_email, subject, body_text, reply_to="", thread_key="", in_reply_to=None, references=None):
+    async def __call__(self, account, *, to_email, subject, body_text, reply_to="", thread_key="", in_reply_to=None, references=None, brand=""):
         self.sent.append(
             {
                 "to_email": to_email,
@@ -90,6 +90,7 @@ class FakeSender:
                 "thread_key": thread_key,
                 "in_reply_to": in_reply_to,
                 "references": references,
+                "brand": brand,
             }
         )
         if not self.ok:

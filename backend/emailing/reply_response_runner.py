@@ -308,6 +308,7 @@ async def _answer_one(
             thread_key=subject,
             in_reply_to=_build_in_reply_to(event),
             references=_build_references(event, sent_message_id),
+            brand=brand_name,
         )
     except Exception:
         logger.exception("[ReplyResponse] send raised for %s", from_email)

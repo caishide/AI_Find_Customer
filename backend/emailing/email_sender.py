@@ -27,6 +27,7 @@ def _send_via_smtp_sync(
     thread_key: str | None = None,
     in_reply_to: str | None = None,
     references: str | None = None,
+    brand: str = "",
 ) -> dict[str, Any]:
     msg = EmailMessage()
     msg["From"] = email.utils.formataddr((account.get("from_name", ""), account.get("from_email", "")))
@@ -46,17 +47,31 @@ def _send_via_smtp_sync(
     if references:
         msg["References"] = references
     # A body that still carries template placeholders ("[Your Name]",
-    # "[Phone]") reads as an unfinished mail merge to the recipient.
-    # Clean it here — the sender is the one chokepoint every outbound
-    # path goes through, so nothing can slip past it.
+    # "[Phone]") reads as an unfinished mail merge to the recipient, and
+    # a body whose signature invents a person ("Alex Thompson",
+    # "Phone: (555) 123-4567") points the customer at a stranger. Clean
+    # both here — the sender is the one chokepoint every outbound path
+    # goes through, so nothing can slip past it.
+    # Addresses we genuinely send from are not invented identities, so
+    # they are exempt from the signature cleanup.
+    known_emails = {
+        str(account.get("from_email", "") or "").strip(),
+        str(account.get("reply_to", "") or "").strip(),
+        str(account.get("smtp_username", "") or "").strip(),
+    }
+    known_emails = {address for address in known_emails if address}
+
     cleaned_body, removed = clean_email_body(
         body_text,
         from_name=str(account.get("from_name", "") or ""),
         from_email=str(account.get("from_email", "") or ""),
+        brand=brand,
+        known_emails=known_emails,
     )
     if removed:
         logger.warning(
-            "[EmailSender] removed unfilled placeholders from body: %s", removed
+            "[EmailSender] removed unfillable or invented content from body: %s",
+            removed,
         )
     msg.set_content(format_plaintext_email_body(cleaned_body))
 
@@ -107,8 +122,15 @@ async def send_email(
     thread_key: str | None = None,
     in_reply_to: str | None = None,
     references: str | None = None,
+    brand: str = "",
 ) -> dict[str, Any]:
-    """Send one email via the configured provider."""
+    """Send one email via the configured provider.
+
+    ``brand`` is the name the thread was started under. It is the one
+    identity claim we keep in a signature: the contact may have been
+    sold on an older brand, and answering under that name is continuity
+    rather than impersonation.
+    """
     if not to_email.strip():
         return {
             "ok": False,
@@ -133,6 +155,7 @@ async def send_email(
                 thread_key=thread_key,
                 in_reply_to=in_reply_to,
                 references=references,
+                brand=brand,
             )
         return {
             "ok": False,

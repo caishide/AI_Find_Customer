@@ -147,6 +147,22 @@ FORBIDDEN_CLAIM_PATTERNS: tuple[str, ...] = (
     r"\bmedical\s+grade\b",
 )
 
+# The single number that is allowed to appear next to MOQ. The
+# wholesale page states 50 units for the standard unit and the
+# retail-ready kit, and says nothing about a 10-unit minimum, so a
+# blacklist of MOQ phrasings only enumerates the ways a model can
+# phrase a wrong number. This is a whitelist instead: any MOQ that
+# names a quantity other than the real one is a violation, whatever
+# sentence it sits in.
+MOQ_QUANTITY_PATTERN = re.compile(
+    r"\bMOQ\b[^.!?\n]{0,40}?\b(\d{1,4})\s*(?:units?|pieces?|pcs?)\b",
+    re.IGNORECASE,
+)
+
+# Quantities the factory actually offers. Consumables are supplied by
+# the case, so they have no unit minimum at all.
+ALLOWED_MOQ_QUANTITIES = frozenset({"50"})
+
 # --- Buyer-facing answers used by the reply agent ------------------------
 BUYER_FAQ: tuple[tuple[str, str], ...] = (
     (
@@ -275,6 +291,17 @@ def find_forbidden_claims(text: str) -> list[str]:
         match = re.search(pattern, haystack, flags=re.IGNORECASE)
         if match:
             hits.append(match.group(0))
+
+    # A MOQ that names a quantity other than the real one is a
+    # violation, whatever sentence it sits in. Enumerating bad phrasings
+    # only lists the ways a model can phrase a wrong number; comparing
+    # the number against what the factory actually offers closes the
+    # whole class.
+    for match in MOQ_QUANTITY_PATTERN.finditer(haystack):
+        quantity = match.group(1)
+        if quantity not in ALLOWED_MOQ_QUANTITIES:
+            hits.append(f"MOQ {quantity} units (only {', '.join(sorted(ALLOWED_MOQ_QUANTITIES))} is real)")
+
     return hits
 
 
