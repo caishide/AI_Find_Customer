@@ -62,7 +62,7 @@ class TestTregWebSearch:
         _enable_treg(monkeypatch)
         captured = {}
 
-        async def fake_post(base_url, api_key, endpoint, body, max_cost):
+        async def fake_post(base_url, api_key, endpoint, body, max_cost, budget=None):
             captured.update(body)
             return ({"output": {"results": []}}, 0.0)
 
@@ -120,7 +120,7 @@ class TestTregPeopleSearch:
         monkeypatch.setattr(get_settings(), "treg_people_search_limit", 3)
         captured = {}
 
-        async def fake_post(base_url, api_key, endpoint, body, max_cost):
+        async def fake_post(base_url, api_key, endpoint, body, max_cost, budget=None):
             captured.update(body)
             return ({"output": {"people": []}}, 0.0)
 

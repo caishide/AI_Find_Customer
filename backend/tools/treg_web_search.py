@@ -12,6 +12,7 @@ Interface mirrors the other web-search tools so it plugs into
 from __future__ import annotations
 
 import logging
+import os
 from typing import Optional
 
 from config.settings import Settings, get_settings
@@ -19,16 +20,23 @@ from config.settings import Settings, get_settings
 logger = logging.getLogger(__name__)
 
 
-def _make_http_client() -> "httpx.AsyncClient":  # noqa: F821
+def _make_http_client(timeout: float | None = None) -> "httpx.AsyncClient":  # noqa: F821
     """AsyncClient honouring env proxies; degrade gracefully when only a SOCKS
-    proxy is configured and socksio is not installed."""
+    proxy is configured and socksio is not installed.
+
+    The timeout defaults to 30s, which is fine for a plain web search. Some
+    treg endpoints (Maps SERP, crawl4ai scrape) routinely take 35-60s
+    through the proxy path, so callers that hit those pass a longer one.
+    """
     import httpx
 
+    if timeout is None:
+        timeout = float(os.environ.get("TREG_HTTP_TIMEOUT", "30") or 30)
     try:
-        return httpx.AsyncClient(trust_env=True, timeout=30.0)
+        return httpx.AsyncClient(trust_env=True, timeout=timeout)
     except RuntimeError as exc:
         if "socksio" in str(exc).lower():
-            return httpx.AsyncClient(trust_env=False, timeout=30.0)
+            return httpx.AsyncClient(trust_env=False, timeout=timeout)
         raise
 
 
@@ -38,9 +46,24 @@ async def _treg_post(
     endpoint: str,
     body: dict,
     max_cost: float,
+    budget: Optional["Budget"] = None,
 ) -> Optional[tuple[dict, float]]:
-    """POST to a treg routed endpoint. Returns (json, cost_usd) or None."""
+    """POST to a treg routed endpoint. Returns (json, cost_usd) or None.
+
+    ``budget`` is the hunt-wide USD ceiling. Every treg call in a hunt —
+    web search, people search, the free-discovery probes — passes through
+    here, so this is the one place that can refuse a call before the
+    money is spent. Without it a channel like people search ($0.007 a
+    call) can drain the account balance inside a single hunt.
+    """
     import httpx
+
+    if budget is not None and not budget.reserve(max_cost):
+        logger.warning(
+            "[TregTool] %s skipped — hunt budget exhausted ($%.4f left)",
+            endpoint, budget.remaining(),
+        )
+        return None
 
     url = f"{base_url.rstrip('/')}/call/{endpoint}"
     headers = {
@@ -54,6 +77,8 @@ async def _treg_post(
             logger.warning(
                 "[TregTool] %s HTTP %d: %.200s", endpoint, resp.status_code, resp.text
             )
+            if budget is not None:
+                budget.release(max_cost)
             return None
         cost_usd = 0.0
         micro = resp.headers.get("X-Treg-Cost-Micro")
@@ -62,9 +87,13 @@ async def _treg_post(
                 cost_usd = int(micro) / 1_000_000
             except ValueError:
                 pass
+        if budget is not None:
+            budget.settle(max_cost, cost_usd)
         return resp.json(), cost_usd
     except Exception as exc:
         logger.warning("[TregTool] %s failed: %s", endpoint, exc)
+        if budget is not None:
+            budget.release(max_cost)
         return None
 
 
@@ -89,11 +118,14 @@ def _parse_web_results(payload: dict) -> list[dict]:
 class TregWebSearchTool:
     """Routed web search — treg picks the provider, falls back on its own."""
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(self, settings: Settings | None = None, budget=None) -> None:
         self._settings = settings or get_settings()
         if not (isinstance(self._settings.treg_api_key, str) and self._settings.treg_api_key):
             raise ValueError("TregWebSearchTool requires TREG_API_KEY.")
         self._backend = "treg"
+        # Hunt-wide USD ceiling. Shared with every other treg-backed
+        # channel so one channel cannot drain the account on its own.
+        self._budget = budget
 
     @property
     def backend(self) -> str:
@@ -130,6 +162,7 @@ class TregWebSearchTool:
             "treg.web.search",
             {"q": q, "limit": max(1, min(int(num or 10), 20))},
             getattr(self._settings, "treg_web_search_max_cost", 0.01),
+            budget=self._budget,
         )
         if treg is None:
             raise RuntimeError("treg web search unavailable")

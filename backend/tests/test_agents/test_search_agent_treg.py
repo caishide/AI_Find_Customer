@@ -100,7 +100,7 @@ class TestPeopleChannel:
             "cost_usd": 0.0,
         }))
 
-        def fake_factory(settings):
+        def fake_factory(settings, budget=None):
             return fake_tool
 
         import tools.treg_people_search as tps
@@ -127,7 +127,7 @@ class TestPeopleChannel:
         monkeypatch.setattr("tools.email_verifier._treg_verify", fake_verify)
         monkeypatch.setattr(
             "tools.treg_people_search.TregPeopleSearchTool",
-            lambda settings: SimpleNamespace(search=AsyncMock(return_value={
+            lambda settings, budget=None: SimpleNamespace(search=AsyncMock(return_value={
                 "people": [_person()],
                 "served_by": "quickenrich",
                 "cost_usd": 0.0,
@@ -159,7 +159,7 @@ class TestPeopleChannel:
         monkeypatch.setattr("tools.email_verifier._treg_verify", fake_verify)
         monkeypatch.setattr(
             "tools.treg_people_search.TregPeopleSearchTool",
-            lambda settings: SimpleNamespace(search=AsyncMock(return_value={
+            lambda settings, budget=None: SimpleNamespace(search=AsyncMock(return_value={
                 "people": [_person()],
                 "served_by": "quickenrich",
                 "cost_usd": 0.0,

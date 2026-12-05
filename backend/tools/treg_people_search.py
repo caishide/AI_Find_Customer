@@ -65,10 +65,13 @@ def _parse_people(payload: dict) -> tuple[list[dict], str]:
 class TregPeopleSearchTool:
     """Routed people search — free-text description or company+title lookup."""
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(self, settings: Settings | None = None, budget=None) -> None:
         self._settings = settings or get_settings()
         if not (isinstance(self._settings.treg_api_key, str) and self._settings.treg_api_key):
             raise ValueError("TregPeopleSearchTool requires TREG_API_KEY.")
+        # Hunt-wide USD ceiling — people search is ~$0.007 a call, so it
+        # must not be able to run past the hunt's ceiling.
+        self._budget = budget
 
     async def search(
         self,
@@ -109,6 +112,7 @@ class TregPeopleSearchTool:
             _ENDPOINT,
             body,
             max_cost,
+            budget=self._budget,
         )
         if treg is None:
             raise RuntimeError("treg people search unavailable")

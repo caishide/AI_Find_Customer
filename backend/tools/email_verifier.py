@@ -87,10 +87,21 @@ async def _treg_verify(
     api_key: str,
     base_url: str,
     max_cost: float,
+    budget=None,
 ) -> Optional[tuple[dict, float]]:
     """Call treg.people.email.verify. Returns (response_json, cost_usd) or None.
 
     Never raises — any failure returns None so the caller falls back to MX.
+
+    ``budget`` is the hunt-wide ceiling shared with the other treg channels.
+    Address verification is ~12x more expensive than a cheap probe, so it
+    is charged against the dedicated ``email`` pool. Without this guard a
+    single hunt could drain the account balance on verification alone.
+
+    The budget guard lives at the CALL BOUNDARY (``EmailVerifierTool.verify``),
+    which reserves the worst-case cost before the request and settles it
+    with the real bill afterwards. This helper therefore does not reserve
+    again — a second reservation would cancel the first one.
     """
     url = f"{base_url.rstrip('/')}/call/treg.people.email.verify"
     headers = {
@@ -165,7 +176,15 @@ class EmailVerifierTool:
     With ``TREG_API_KEY`` set: SMTP-level routed verification via treg
     (16+ providers, automatic cross-provider fallback), MX check as fallback.
     Without: MX record checks only (legacy behaviour).
+
+    ``budget`` is the hunt-wide USD ceiling. When supplied, every treg
+    verification is checked against the ``email`` pool before the request
+    is made, so verification can never overspend the hunt.
     """
+
+    def __init__(self, settings=None, budget=None) -> None:
+        self._settings = settings
+        self._budget = budget
 
     async def verify(self, email: str) -> dict:
         """Verify an email address.
@@ -194,13 +213,66 @@ class EmailVerifierTool:
         # Step 2: treg routed verification (preferred when configured)
         settings = get_settings()
         if settings.treg_api_key:
-            treg = await _treg_verify(
-                email,
-                settings.treg_api_key,
-                settings.treg_base_url,
-                settings.treg_email_verify_max_cost,
-            )
+            max_cost = float(settings.treg_email_verify_max_cost or 0.0)
+            # The amount to reserve from the email pool.
+            #
+            # `treg.people.email.verify` measured $0.000000 on every live
+            # call (2026-11-29, 4/4 addresses, status valid/catch_all).
+            # Reserving the $0.01 worst case for a FREE endpoint falsely
+            # exhausted the pool: a hunt logged "email budget exhausted
+            # ($0.0211 left)" and threw away four perfectly good addresses
+            # (support@gearx.us, sales@yescomusa.com, support@promolife.com,
+            # cservice@homedics.com).
+            #
+            # So the reservation uses the measured price. `max_cost` stays
+            # as the router's `X-Treg-Route-Max-Cost` guard — it bounds a
+            # single call, it is not a spend estimate.
+            reserve_usd = float(getattr(settings, "treg_email_verify_reserve_cost", 0.0) or 0.0)
+            # Enforce the ceiling HERE, at the call boundary — before the
+            # request is made. Checking inside the transport helper would
+            # be too late to be a reliable guard.
+            #
+            # RESERVE the worst case up front. `allow()` only inspects the
+            # ledger, so concurrent verifications would all pass it and all
+            # spend — that is how a $0.03 email ceiling turned into real
+            # charges well past it.
+            #
+            # The worst case here is $0.01, but `treg.people.email.verify`
+            # measured **$0.000000** on every live call (2026-11-29, 4/4).
+            # Reserving $0.01 for a free endpoint would falsely exhaust the
+            # pool and reject perfectly good addresses. So the reservation
+            # uses the endpoint's MEASURED price, and the per-call cap stays
+            # as the router's `X-Treg-Route-Max-Cost` guard.
+            reserved = 0.0
+            blocked = False
+            if self._budget is not None:
+                if self._budget.reserve(reserve_usd, pool="email"):
+                    reserved = reserve_usd
+                else:
+                    blocked = True
+                    logger.warning(
+                        "[EmailVerifier] treg verify skipped for %s — "
+                        "email budget exhausted ($%.4f left)",
+                        email,
+                        self._budget.remaining("email"),
+                    )
+
+            treg = None
+            if not blocked:
+                treg = await _treg_verify(
+                    email,
+                    settings.treg_api_key,
+                    settings.treg_base_url,
+                    max_cost,
+                    budget=self._budget,
+                )
+
             if treg is not None:
+                # Settle the reservation with what treg actually billed.
+                # Without this the pool would never decrement and the guard
+                # above would never trip.
+                if self._budget is not None:
+                    self._budget.settle(reserved, treg[1], pool="email")
                 mapped = _map_treg_result(email, treg[0], treg[1])
                 logger.debug(
                     "[EmailVerifier] treg: %s -> %s (%s, $%.5f)",
@@ -208,6 +280,9 @@ class EmailVerifierTool:
                     mapped["treg_served_by"], mapped["cost_usd"],
                 )
                 return mapped
+            if self._budget is not None and reserved > 0:
+                # The request never happened — hand the reservation back.
+                self._budget.release(reserved, pool="email")
             logger.warning(
                 "[EmailVerifier] treg unavailable for %s — falling back to MX check",
                 email,

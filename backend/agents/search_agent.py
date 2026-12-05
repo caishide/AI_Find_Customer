@@ -380,6 +380,55 @@ async def _web_channel_search(
             }
 
 
+# ── free discovery channel (customs / B2B dirs / exhibitors / yellow pages) ──
+
+async def _free_discovery_search_keyword(
+    keyword: str,
+    tool,
+    semaphore: asyncio.Semaphore,
+    *,
+    country: str = "",
+    settings=None,
+) -> dict:
+    """Run the free-source discovery stack for one keyword.
+
+    Returns rows in the standard search-result shape ({title, link, snippet,
+    position}) so the downstream lead-extraction / ICP-scoring / CRM path is
+    unchanged. The link is the company's own website when one was found.
+    """
+    async with semaphore:
+        try:
+            from tools.free_discovery import cities_for_country
+
+            cities = cities_for_country(country)
+            results = await tool.discover(
+                keyword,
+                country=country,
+                cities=cities,
+                limit=int(getattr(settings, "free_discovery_limit", 25) or 25),
+            )
+            logger.info(
+                "[FreeDiscovery] query=%r country=%s -> %d candidates",
+                keyword, country or "(any)", len(results),
+            )
+            return {
+                "keyword": keyword,
+                "results": results,
+                "result_count": len(results),
+                "source": "free_discovery",
+                "error": None,
+            }
+        except Exception as e:
+            logger.warning("[FreeDiscovery] FAILED query=%r: %s", keyword, e)
+            return {
+                "keyword": keyword,
+                "results": [],
+                "result_count": 0,
+                "source": "free_discovery",
+                "error": str(e),
+            }
+
+
 # ── treg people channel (decision-maker direct harvest) ──────────────────────
 
 def _treg_enabled(settings) -> bool:
@@ -567,12 +616,16 @@ async def search_node(state: HuntState) -> dict:
 
     # ── WORKBUDDY PATCH (multi-channel search v2) ───────────────────
     # 通道由环境变量 SEARCH_CHANNELS 控制（start_backend.sh 导出），默认全开：
-    #   brave | exa | firecrawl | tavily | maps | treg | treg_people
+    #   brave | exa | firecrawl | tavily | maps | youcom | treg | free
     # key 为空的通道自动跳过；exa/firecrawl 支持逗号分隔多账号 key 轮询。
-    # treg = routed web search（treg.web.search，20+ 供应商自动降级）；
-    # treg_people = 决策人直采（treg.people.search，结果直接进 leads）。
+    # treg = routed web search（treg.web.search，20+ 供应商自动降级）。
+    #
+    # treg_people 已停用（2026-11-29）：它只调 treg.people.search
+    # （$0.007/次，占 treg 账单 62%），产出的记录没有邮箱/网站，无法进 CRM。
+    # 邮箱验证走 treg.people.email.verify（由 lead_extract_agent 调用），
+    # 与本通道无关，不受影响。
     channels = [c.strip().lower() for c in os.environ.get(
-        "SEARCH_CHANNELS", "brave,exa,firecrawl,tavily,maps,youcom,treg,treg_people").split(",") if c.strip()]
+        "SEARCH_CHANNELS", "brave,exa,firecrawl,tavily,maps,youcom,treg,free").split(",") if c.strip()]
     if not channels:
         channels = ["tavily", "maps"]
 
@@ -643,11 +696,35 @@ async def search_node(state: HuntState) -> dict:
         else:
             logger.info("[SearchAgent] channel 'maps' skipped - SERPER_API_KEY empty")
 
+    # Every treg-backed channel (web search, people search, the
+    # free-discovery probes) spends from ONE hunt-wide budget. People
+    # search alone is ~$0.007 a call, so without a shared ceiling a
+    # single hunt could drain the account balance.
+    treg_budget = None
+    if _treg_enabled(settings):
+        try:
+            from tools.free_discovery import get_hunt_budget
+
+            hunt_id = state.get("hunt_id", "") or ""
+            treg_budget = get_hunt_budget(
+                hunt_id,
+                limit_usd=float(getattr(settings, "free_discovery_max_cost_per_hunt", 0.05)),
+                email_limit_usd=float(getattr(settings, "free_discovery_email_max_cost", 0.03)),
+            )
+            logger.info(
+                "[SearchAgent] treg budget: hunt=%s remaining=$%.4f (email pool $%.4f)",
+                hunt_id[:8] or "(no-id)",
+                treg_budget.remaining(),
+                treg_budget.remaining("email"),
+            )
+        except Exception as e:
+            logger.warning("[SearchAgent] treg budget unavailable: %s", e)
+
     if "treg" in channels:
         if _treg_enabled(settings):
             try:
                 from tools.treg_web_search import TregWebSearchTool
-                _add_web_channel("treg_web", TregWebSearchTool(settings))
+                _add_web_channel("treg_web", TregWebSearchTool(settings, budget=treg_budget))
             except Exception as e:
                 logger.warning("[SearchAgent] Treg web unavailable: %s", e)
         else:
@@ -657,7 +734,7 @@ async def search_node(state: HuntState) -> dict:
         if _treg_enabled(settings):
             try:
                 from tools.treg_people_search import TregPeopleSearchTool
-                people_tool = TregPeopleSearchTool(settings)
+                people_tool = TregPeopleSearchTool(settings, budget=treg_budget)
                 country = gl.upper()[:2] if gl else ""
                 search_tasks.extend(
                     _treg_people_search_keyword(kw, people_tool, semaphore, country=country)
@@ -667,6 +744,47 @@ async def search_node(state: HuntState) -> dict:
                 logger.warning("[SearchAgent] Treg people unavailable: %s", e)
         else:
             logger.info("[SearchAgent] channel 'treg_people' skipped - TREG_API_KEY empty")
+
+    # free_discovery — free public sources (customs/trade records, B2B
+    # directories, exhibitor rosters, yellow pages, DDG search/maps).
+    # Costs $0.000000–$0.000250 per call and never falls back to a paid
+    # provider or to BetterContact (BC). One shared budget across all
+    # keywords AND all rounds of the hunt, so a single hunt can never
+    # overspend — the balance is only $0.34 and a 10-round hunt with a
+    # per-round budget would blow straight through it.
+    if "free" in channels:
+        if _treg_enabled(settings) and getattr(settings, "free_discovery_enabled", False):
+            try:
+                from tools.free_discovery import get_hunt_budget, FreeDiscoveryTool
+
+                hunt_id = state.get("hunt_id", "") or ""
+                # Same ledger as the other treg channels — one ceiling for
+                # the whole hunt, whichever channel spends it.
+                free_budget = treg_budget or get_hunt_budget(
+                    hunt_id,
+                    limit_usd=float(getattr(settings, "free_discovery_max_cost_per_hunt", 0.05)),
+                    email_limit_usd=float(getattr(settings, "free_discovery_email_max_cost", 0.03)),
+                )
+                logger.info(
+                    "[SearchAgent] free discovery budget: hunt=%s remaining=$%.4f "
+                    "(email pool $%.4f)",
+                    hunt_id[:8] or "(no-id)",
+                    free_budget.remaining(),
+                    free_budget.remaining("email"),
+                )
+                free_tool = FreeDiscoveryTool(settings, budget=free_budget)
+                free_country = gl.upper()[:2] if gl else ""
+                for kw in keywords:
+                    search_tasks.append(
+                        _free_discovery_search_keyword(
+                            kw, free_tool, semaphore,
+                            country=free_country, settings=settings,
+                        )
+                    )
+            except Exception as e:
+                logger.warning("[SearchAgent] free discovery unavailable: %s", e)
+        else:
+            logger.info("[SearchAgent] channel 'free' skipped - TREG_API_KEY empty or disabled")
 
     logger.info(
         "[SearchAgent] Tool routing: regions=%s -> channels=%s",
