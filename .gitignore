@@ -138,3 +138,6 @@ backend/template_seed_cache.json
 backend/试跑评估报告.md
 backend/多通道测试报告.md
 backend/品牌词Hunt报告.md
+
+# 轮转产生的日志分片（logrotate）不入库
+backend/uvicorn.log*

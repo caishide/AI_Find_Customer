@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from pathlib import Path
 from typing import Any
 
 N8N_BASE_URL = os.environ.get("N8N_BASE_URL", "http://127.0.0.1:15678")
@@ -30,8 +31,36 @@ WORKSPACE = "workspace_14g3g9n62pbz9hxhq9x42rwlo"
 #: The n8n workflow that proxies GraphQL calls to Twenty.
 PROXY_WORKFLOW_NAME = "QFtwGraphqlProxy · Twenty 写代理"
 PROXY_WEBHOOK_PATH = "qf-tw-graphql"
-#: Webhook auth token (httpHeaderAuth credential created 2026-12-06 during security hardening)
-PROXY_WEBHOOK_TOKEN = os.environ.get("QF_TWPROXY_TOKEN", "c7d89e911fd3933da14dcda5016679899ffe75b8a9f53671")
+
+
+def _resolve_proxy_token() -> str:
+    """Resolve the token for the qf-tw-graphql webhook.
+
+    The webhook has required httpHeaderAuth (``X-QF-TWPROXY-TOKEN``) since
+    2026-12-06. The token lives in ``backend/.env`` (git-ignored) and is
+    exported into the process environment by ``start_backend.sh``.
+
+    It is deliberately not hardcoded here: a literal in this module would
+    land in git history. Resolution is lazy so an unrelated import of this
+    module never fails on a missing token — only an actual proxy call does.
+    """
+    token = os.environ.get("QF_TWPROXY_TOKEN", "").strip()
+    if token:
+        return token
+    env_path = Path(__file__).resolve().parent.parent / ".env"
+    try:
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith("QF_TWPROXY_TOKEN="):
+                value = line.split("=", 1)[1].strip().strip('"').strip("'")
+                if value:
+                    return value
+    except OSError:
+        pass
+    raise RuntimeError(
+        "QF_TWPROXY_TOKEN is not set. Add it to backend/.env "
+        "(start_backend.sh exports it into the environment)."
+    )
 
 
 def _run(cmd: list[str], *, timeout: int = 60) -> str:
@@ -70,16 +99,17 @@ def run_graphql(query: str, variables: dict[str, Any] | None = None) -> dict[str
 
     The proxy workflow's HTTP node reads ``query`` and ``variables`` from
     the webhook payload's top level, so they are sent there directly.
-    
+
     As of 2026-12-06, the qf-tw-graphql webhook requires httpHeaderAuth
     (X-QF-TWPROXY-TOKEN) to prevent unauthenticated access.
     """
+    token = _resolve_proxy_token()
     payload = json.dumps({"query": query, "variables": variables or {}})
     out = _run([
         "curl", "-s", "-m", "90", "-X", "POST",
         f"{N8N_BASE_URL}/webhook/{PROXY_WEBHOOK_PATH}",
         "-H", "Content-Type: application/json",
-        "-H", f"X-QF-TWPROXY-TOKEN: {PROXY_WEBHOOK_TOKEN}",
+        "-H", f"X-QF-TWPROXY-TOKEN: {token}",
         "-d", payload,
     ], timeout=120)
     try:
