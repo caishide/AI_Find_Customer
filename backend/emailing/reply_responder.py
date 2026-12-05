@@ -230,7 +230,12 @@ async def classify_intent(
             _classify_prompt(inbound_subject, inbound_snippet),
             system=_CLASSIFY_SYSTEM,
             temperature=0.0,
-            max_tokens=300,
+            # The model reasons before it answers, and the reasoning is
+            # billed against the same budget as the answer. A budget
+            # small enough for the JSON alone is spent entirely on
+            # thinking, the reply comes back empty, and the classifier
+            # reports "unparseable" for a question it had understood.
+            max_tokens=2000,
             response_format={"type": "json_object"},
         )
     except Exception:
@@ -351,6 +356,13 @@ async def draft_reply(
     # The model occasionally returns an empty body. One retry clears it in
     # practice; without the retry a real prospect's reply would sit in the
     # approval queue for no good reason.
+    #
+    # The retry also raises the token budget. An empty body is usually not
+    # model flakiness: this model reasons before it answers and the
+    # reasoning is billed against the same budget, so a budget sized for
+    # the JSON alone gets spent on thinking and the answer arrives
+    # truncated to nothing. Retrying with the same budget would fail the
+    # same way.
     last_reason = ""
     for attempt in range(2):
         try:
@@ -358,7 +370,7 @@ async def draft_reply(
                 prompt,
                 system=_DRAFT_SYSTEM,
                 temperature=0.4 if attempt == 0 else 0.6,
-                max_tokens=1200,
+                max_tokens=1200 if attempt == 0 else 2500,
                 response_format={"type": "json_object"},
             )
         except Exception:
