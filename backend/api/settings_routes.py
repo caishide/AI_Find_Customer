@@ -7,16 +7,17 @@ import os as _os
 from datetime import datetime, timezone
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 
 from config.settings import get_settings
 from config.settings_store import is_configured, read_settings, update_settings
+from api.security import require_api_access
 from automation.notifier import send_feishu_text
 from emailing.imap_client import test_imap_connection
 from emailing.smtp_client import test_smtp_connection
 
-router = APIRouter(prefix="/api/settings", tags=["settings"])
+router = APIRouter(prefix="/api/settings", tags=["settings"], dependencies=[Depends(require_api_access)])
 
 
 class SettingsPayload(BaseModel):
@@ -410,7 +411,7 @@ def _mask(value: str) -> str:
     """Partially mask a secret value for display."""
     if not value or len(value) < 8:
         return value
-    return value[:4] + "****" + value[-4:]
+    return value[:3] + "****"
 
 
 def _is_masked(value: str) -> bool:
