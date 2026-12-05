@@ -5,6 +5,14 @@
 # - 搜索通道多开（brave/exa/firecrawl/tavily/maps，key 为空的通道自动跳过）
 cd "$(dirname "$0")"
 
+# Export QF_TWPROXY_TOKEN from .env into os.environ for tooling/twenty_graphql.py.
+# We grep-extract rather than sourcing the full .env, because .env contains
+# JSON values (e.g. CORS_ORIGINS=[...]) that break set -a; source .env.
+if [ -f ".env" ]; then
+  _twproxy=$(grep -m1 '^QF_TWPROXY_TOKEN=' .env | cut -d= -f2-)
+  [ -n "$_twproxy" ] && export QF_TWPROXY_TOKEN="$_twproxy"
+fi
+
 GW=$(ip route show default | awk '/default/ {print $3}')
 if [ -n "$GW" ] && curl -sS -m 3 -x "http://$GW:7897" -o /dev/null https://r.jina.ai 2>/dev/null; then
   export HTTP_PROXY="http://$GW:7897"
