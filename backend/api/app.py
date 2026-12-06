@@ -494,6 +494,7 @@ async def _email_scheduler_loop() -> None:
     does not fix itself by retrying — warn once instead of every 60s.
     """
     warned = False
+    held_logged = 0
     while True:
         try:
             settings = get_settings()
@@ -520,6 +521,11 @@ async def _email_scheduler_loop() -> None:
             result = await run_scheduler_once(store)
             if result["sent"] or result["failed"]:
                 logger.info("[EmailScheduler] sent=%s failed=%s skipped=%s", result["sent"], result["failed"], result["skipped"])
+            # Held messages come back on every pass until they are approved or
+            # the sequence is dealt with; report the count when it changes.
+            if result["held"] != held_logged:
+                logger.info("[EmailScheduler] %s pending message(s) held back: not approved for sending", result["held"])
+                held_logged = result["held"]
         except asyncio.CancelledError:
             raise
         except Exception:
