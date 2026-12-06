@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import socket
+import time
 from argparse import Namespace
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
@@ -101,6 +102,35 @@ def _notify_feishu(text: str) -> None:
 
 async def _notify_feishu_async(text: str) -> None:
     await asyncio.to_thread(_notify_feishu, text)
+
+
+_feishu_failure_state = {"at": 0.0, "error": ""}
+
+
+def _warn_feishu_failure(what: str, exc: Exception) -> None:
+    """A webhook that has been removed fails every message. Say it once, then
+    at most every 30 minutes — quiet until it changes, like the other loops
+    treat configuration faults."""
+    now = time.monotonic()
+    message = str(exc)
+    if message != _feishu_failure_state["error"] or now - _feishu_failure_state["at"] >= 1800:
+        logger.warning("[AutomationNotify] %s not delivered: %s", what, message)
+        _feishu_failure_state["at"] = now
+        _feishu_failure_state["error"] = message
+
+
+async def _send_feishu_safely(webhook_url: str, text: str, *, what: str) -> bool:
+    """Send one notification without letting the outcome break the loop.
+
+    send_feishu_text raises when Feishu refuses a message; before it did, a
+    refused notification looked exactly like a delivered one.
+    """
+    try:
+        await asyncio.to_thread(send_feishu_text, webhook_url, text)
+    except Exception as exc:
+        _warn_feishu_failure(what, exc)
+        return False
+    return True
 
 
 def _extract_hunt_id_from_error(message: str) -> str:
@@ -709,20 +739,20 @@ async def _automation_notify_loop() -> None:
                     or now_monotonic - last_discovery_flush_at >= batch_flush_interval
                 ):
                     text = render_discovery_batch_text(discovery_buffer[:])
-                    await asyncio.to_thread(send_feishu_text, webhook_url, text)
-                    discovery_buffer.clear()
-                    last_discovery_flush_at = now_monotonic
-                    logger.info("[AutomationNotify] discovery batch sent")
+                    if await _send_feishu_safely(webhook_url, text, what="discovery batch"):
+                        discovery_buffer.clear()
+                        last_discovery_flush_at = now_monotonic
+                        logger.info("[AutomationNotify] discovery batch sent")
 
                 if send_buffer and (
                     len(send_buffer) >= send_batch_size
                     or now_monotonic - last_send_flush_at >= batch_flush_interval
                 ):
                     text = render_send_batch_text(send_buffer[:])
-                    await asyncio.to_thread(send_feishu_text, webhook_url, text)
-                    send_buffer.clear()
-                    last_send_flush_at = now_monotonic
-                    logger.info("[AutomationNotify] send batch sent")
+                    if await _send_feishu_safely(webhook_url, text, what="send batch"):
+                        send_buffer.clear()
+                        last_send_flush_at = now_monotonic
+                        logger.info("[AutomationNotify] send batch sent")
 
             if bool(settings.automation_summary_enabled):
                 interval = max(300, int(settings.automation_summary_interval_seconds or 7200))
@@ -731,9 +761,9 @@ async def _automation_notify_loop() -> None:
                     metrics = collect_automation_metrics(hours=max(1, interval // 3600))
                     metrics["status_snapshot"] = status
                     text = render_summary_text(metrics)
-                    await asyncio.to_thread(send_feishu_text, webhook_url, text)
-                    last_summary_at = now_monotonic
-                    logger.info("[AutomationNotify] summary sent")
+                    if await _send_feishu_safely(webhook_url, text, what="summary"):
+                        last_summary_at = now_monotonic
+                        logger.info("[AutomationNotify] summary sent")
 
             if bool(settings.automation_alerts_enabled):
                 alert_interval = max(300, int(settings.automation_alert_interval_seconds or 1800))
@@ -747,8 +777,8 @@ async def _automation_notify_loop() -> None:
                     )
                     if should_alert:
                         text = render_alert_text(status, metrics)
-                        await asyncio.to_thread(send_feishu_text, webhook_url, text)
-                        logger.warning("[AutomationNotify] alert sent")
+                        if await _send_feishu_safely(webhook_url, text, what="alert"):
+                            logger.warning("[AutomationNotify] alert sent")
                     last_alert_at = now_monotonic
         except asyncio.CancelledError:
             raise
