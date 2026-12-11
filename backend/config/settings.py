@@ -318,6 +318,14 @@ class Settings(BaseSettings):
     automation_consumer_request_timeout_seconds: int = 60
     automation_consumer_auto_start_campaign: bool = True
 
+    # --- FactSales outbound integration ---
+    # Empty webhook URL disables the publisher. The token must match
+    # FACTSALES_HUNT_INTERNAL_TOKEN in the FactSales deployment.
+    factsales_hunt_webhook_url: str = ""
+    factsales_hunt_internal_token: str = ""
+    factsales_tenant_id: str = ""
+    factsales_hunt_source_scope: str = "ai-hunter"
+
     # --- Hunt persistence ---
     hunts_dir: str = _resolve_dir("data/hunts")  # directory for JSON hunt files
 

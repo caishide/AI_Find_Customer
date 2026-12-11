@@ -32,6 +32,7 @@ from api.hunt_store import load_all_hunts, save_hunt, now_iso
 from api.security import require_api_access
 from graph.builder import build_graph
 from graph.evaluate import evaluate_progress, should_continue_hunting, _build_keyword_performance
+from integration.factsales import publish_hunt_run
 from observability.cost_tracker import get_tracker, remove_tracker
 
 logger = logging.getLogger(__name__)
@@ -724,6 +725,9 @@ async def _run_hunt(hunt_id: str, request: HuntRequest) -> None:
             "hunt_round": accumulated.get("hunt_round", 0),
         })
 
+        await publish_hunt_run(hunt_id, _hunts[hunt_id])
+        save_hunt(hunt_id, _hunts[hunt_id])
+
     except HuntCancelledError as e:
         logger.warning("[Hunt %s] Cancelled: %s", hunt_id[:8], e)
         cost_summary = get_tracker(hunt_id).to_summary()
@@ -970,6 +974,9 @@ async def _run_resume_hunt(hunt_id: str, request: ResumeRequest, prior_result: d
             "email_sequences_count": len(accumulated.get("email_sequences", [])),
             "hunt_round": accumulated.get("hunt_round", 0),
         })
+
+        await publish_hunt_run(hunt_id, _hunts[hunt_id])
+        save_hunt(hunt_id, _hunts[hunt_id])
 
     except HuntCancelledError as e:
         logger.warning("[Hunt %s] Resume cancelled: %s", hunt_id[:8], e)
