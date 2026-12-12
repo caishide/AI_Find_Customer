@@ -100,6 +100,39 @@ def test_build_payload_carries_last_seen_at_and_placeholder_customs():
     assert record["evidence"][0]["evidence_type"] == "website_product"
 
 
+def test_build_payload_folds_duplicate_identities_and_merges_evidence():
+    """The same company twice in one run must become one record.
+
+    FactSales keeps one row per external_lead_id; two identical records in one
+    batch would collide on that unique constraint and roll the batch back.
+    """
+    lead = {
+        "company_name": "Duplicate Factory",
+        "website": "https://duplicate.example/about",
+        "country_code": "VN",
+        "evidence": [{"claim": "about page", "source_url": "https://duplicate.example/about"}],
+    }
+    other = {
+        "company_name": "Duplicate Factory",
+        "website": "https://duplicate.example/about",
+        "country_code": "VN",
+        "evidence": [{"claim": "product page", "source_url": "https://duplicate.example/products"}],
+    }
+    payload = build_payload(
+        "hunt-dup",
+        [lead, other],
+        tenant_id="11111111-1111-4111-8111-111111111111",
+        source_scope="ai-hunter",
+    )
+
+    assert len(payload["records"]) == 1
+    record = payload["records"][0]
+    # Both evidence entries survive the fold.
+    assert [item["claim"] for item in record["evidence"]] == ["about page", "product page"]
+    # The idempotency key is still the run id alone.
+    assert payload["idempotency_key"] == "hunt:hunt-dup"
+
+
 @pytest.mark.asyncio
 async def test_publish_marks_response_and_failure(monkeypatch):
     monkeypatch.setenv("FACTSALES_HUNT_WEBHOOK_URL", "https://factsales.invalid/webhook")

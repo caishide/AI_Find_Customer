@@ -81,6 +81,21 @@ def _evidence(lead: dict[str, Any]) -> list[dict[str, str]]:
     return evidence
 
 
+def _merge_evidence(
+    first: list[dict[str, str]], second: list[dict[str, str]]
+) -> list[dict[str, str]]:
+    """Union two evidence lists, keeping the first occurrence of each source."""
+    merged: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in list(first) + list(second):
+        marker = f"{item.get('source_url', '')}\x1f{item.get('claim', '')}"
+        if marker in seen:
+            continue
+        seen.add(marker)
+        merged.append(item)
+    return merged
+
+
 def build_payload(
     hunt_id: str,
     leads: list[dict[str, Any]],
@@ -89,8 +104,17 @@ def build_payload(
     source_scope: str,
     last_seen_at: str | None = None,
 ) -> dict[str, Any]:
-    """Map engine leads to FactSales ``HuntResult`` records."""
+    """Map engine leads to FactSales ``HuntResult`` records.
+
+    The engine can surface the same company twice within one run (e.g. the same
+    listing reached through two search rounds).  FactSales keeps one row per
+    ``(tenant, source, scope, object_type, external_lead_id)``, so two records
+    with the same identity in one batch would collide on that unique constraint
+    and roll the whole batch back.  Duplicates are therefore folded into one
+    record, merging their evidence instead of dropping it.
+    """
     records: list[dict[str, Any]] = []
+    index: dict[str, int] = {}
     for lead in leads:
         if not isinstance(lead, dict):
             continue
@@ -106,7 +130,7 @@ def build_payload(
             person_email = emails[0] if emails else ""
 
         external_id = _stable_id("hunt", hunt_id, company, website, person_email)
-        records.append({
+        record = {
             "external_lead_id": external_id,
             "company_name": company or None,
             "company_domain": _domain(website),
@@ -120,7 +144,15 @@ def build_payload(
             "profile_text": str(lead.get("description") or "").strip() or None,
             "last_seen_at": last_seen_at,
             "evidence": _evidence(lead),
-        })
+        }
+        if external_id in index:
+            # Same identity twice in one run: fold into the existing record and
+            # keep every distinct piece of evidence.
+            existing = records[index[external_id]]
+            existing["evidence"] = _merge_evidence(existing["evidence"], record["evidence"])
+            continue
+        index[external_id] = len(records)
+        records.append(record)
 
     return {
         "tenant_id": tenant_id,
