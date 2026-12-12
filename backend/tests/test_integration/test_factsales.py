@@ -21,7 +21,7 @@ def _clear_settings_cache(monkeypatch):
     get_settings.cache_clear()
 
 
-def test_build_payload_maps_engine_lead_to_factales_contract():
+def test_build_payload_maps_engine_lead_to_factsales_contract():
     payload = build_payload(
         "hunt-1",
         [{
@@ -49,19 +49,55 @@ def test_build_payload_maps_engine_lead_to_factales_contract():
 
     assert payload["tenant_id"] == "11111111-1111-4111-8111-111111111111"
     assert payload["source_scope"] == "ai-hunter"
-    assert payload["idempotency_key"].startswith("hunt:")
+    # Idempotency is keyed by run id only, so one run maps to one inbound batch.
+    assert payload["idempotency_key"] == "hunt:hunt-1"
     record = payload["records"][0]
     assert record["company_name"] == "Example Factory"
     assert record["company_domain"] == "example.factory"
     assert record["company_country"] == "CN"
     assert record["person_email"] == "jane@example.factory"
     assert record["profile_text"] == "A supplier"
+    assert record["last_seen_at"] is None
     assert record["evidence"] == [{
         "source_url": "https://example.factory/product",
         "evidence_type": "import_signal",
         "claim": "product page",
         "confidence": "medium",
     }]
+
+
+def test_build_payload_key_is_stable_when_content_changes():
+    """Same run id, different payload content -> same idempotency key."""
+    first = build_payload(
+        "hunt-2", [{"company_name": "A"}],
+        tenant_id="11111111-1111-4111-8111-111111111111", source_scope="ai-hunter",
+    )
+    second = build_payload(
+        "hunt-2", [{"company_name": "B"}, {"company_name": "C"}],
+        tenant_id="11111111-1111-4111-8111-111111111111", source_scope="ai-hunter",
+    )
+    assert first["idempotency_key"] == second["idempotency_key"] == "hunt:hunt-2"
+    assert first["records"] != second["records"]
+
+
+def test_build_payload_carries_last_seen_at_and_placeholder_customs():
+    payload = build_payload(
+        "hunt-3",
+        [{
+            "company_name": "Placeholder Factory",
+            "website": "https://placeholder.example/about",
+            "country_code": "VN",
+            "customs_data": "No data found",
+            "evidence": [{"claim": "about page", "source_url": "https://placeholder.example/about"}],
+        }],
+        tenant_id="11111111-1111-4111-8111-111111111111",
+        source_scope="ai-hunter",
+        last_seen_at="2026-12-12T04:32:43+00:00",
+    )
+    record = payload["records"][0]
+    assert record["last_seen_at"] == "2026-12-12T04:32:43+00:00"
+    # "No data found" is a placeholder, not an import signal.
+    assert record["evidence"][0]["evidence_type"] == "website_product"
 
 
 @pytest.mark.asyncio
@@ -72,7 +108,10 @@ async def test_publish_marks_response_and_failure(monkeypatch):
 
     def ok_handler(request: httpx.Request) -> httpx.Response:
         assert request.headers["X-Internal-Token"] == "test-token"
-        assert json.loads(request.content)["records"][0]["company_name"] == "Example Factory"
+        assert request.headers["Idempotency-Key"] == "hunt:hunt-1"
+        body = json.loads(request.content)
+        assert body["idempotency_key"] == "hunt:hunt-1"
+        assert body["records"][0]["company_name"] == "Example Factory"
         return httpx.Response(201, json={"success": True, "data": {"run_id": "run-1"}})
 
     transport = httpx.MockTransport(ok_handler)
@@ -92,8 +131,26 @@ async def test_publish_marks_response_and_failure(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_publish_treats_replay_as_duplicate_not_failure(monkeypatch):
+    monkeypatch.setenv("FACTSALES_HUNT_WEBHOOK_URL", "https://factsales.invalid/webhook")
+    monkeypatch.setenv("FACTSALES_HUNT_INTERNAL_TOKEN", "test-token")
+    monkeypatch.setenv("FACTSALES_TENANT_ID", "11111111-1111-4111-8111-111111111111")
+
+    def replay_handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Idempotency-Key"] == "hunt:hunt-4"
+        return httpx.Response(409, json={"code": "idempotency_replayed"})
+
+    hunt = {"result": {"leads": [{"company_name": "Example Factory"}]}}
+    assert await publish_hunt_run(
+        "hunt-4", hunt, transport=httpx.MockTransport(replay_handler)
+    ) == "duplicate"
+    assert hunt["factsales_push_status"] == "duplicate"
+    assert "factsales_push_error" not in hunt
+
+
+@pytest.mark.asyncio
 async def test_publish_skips_when_unconfigured(monkeypatch):
     monkeypatch.delenv("FACTSALES_HUNT_WEBHOOK_URL", raising=False)
     hunt = {}
-    assert await publish_hunt_run("hunt-3", hunt) == "skipped"
+    assert await publish_hunt_run("hunt-5", hunt) == "skipped"
     assert hunt["factsales_push_status"] == "skipped"

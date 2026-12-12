@@ -3,12 +3,16 @@
 The publisher is intentionally best-effort at the hunt lifecycle layer: a failed
 HTTP push must not discard a completed hunt.  The caller records the delivery
 state on the persisted hunt so operators can retry it without regenerating leads.
+
+Idempotency: the FactSales endpoint keys on the ``Idempotency-Key`` header and
+rejects a replay of the same key with 409.  The key is derived from the hunt
+(run) id alone, so one run maps to exactly one inbound batch regardless of how
+often it is published (retry, resume) or how the payload content changes.
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 from typing import Any
 from urllib.parse import urlparse
@@ -26,9 +30,37 @@ def _stable_id(*parts: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
+def _idempotency_key(hunt_id: str) -> str:
+    """Inbound idempotency key, derived from the run id alone.
+
+    FactSales prefers the ``Idempotency-Key`` header and falls back to
+    ``body.idempotency_key``; both carry this same value so one run always hits
+    the same idempotency record (same key replay -> 409) no matter which field
+    the receiver reads.
+    """
+    return "hunt:" + hunt_id.strip()
+
+
 def _domain(website: str) -> str | None:
     host = urlparse(website).hostname
     return host.lower() if host else None
+
+
+def _has_customs_signal(lead: dict[str, Any]) -> bool:
+    """True when the lead carries real import/customs data.
+
+    The search agent stores the literal string ``"No data found"`` when it
+    could not pull customs records; that placeholder must not be reported as an
+    import signal.
+    """
+    raw = lead.get("customs_data")
+    if raw is None or raw is False:
+        return False
+    if isinstance(raw, str):
+        return raw.strip().lower() not in ("", "no data found", "none", "null", "n/a", "-")
+    if isinstance(raw, (list, dict)):
+        return bool(raw)
+    return bool(raw)
 
 
 def _evidence(lead: dict[str, Any]) -> list[dict[str, str]]:
@@ -39,7 +71,7 @@ def _evidence(lead: dict[str, Any]) -> list[dict[str, str]]:
         source_url = str(raw.get("source_url") or "").strip()
         if not source_url:
             continue
-        evidence_type = "import_signal" if lead.get("customs_data") else "website_product"
+        evidence_type = "import_signal" if _has_customs_signal(lead) else "website_product"
         evidence.append({
             "source_url": source_url,
             "evidence_type": evidence_type,
@@ -55,6 +87,7 @@ def build_payload(
     *,
     tenant_id: str,
     source_scope: str,
+    last_seen_at: str | None = None,
 ) -> dict[str, Any]:
     """Map engine leads to FactSales ``HuntResult`` records."""
     records: list[dict[str, Any]] = []
@@ -85,14 +118,14 @@ def build_payload(
             "linkedin_url": str(person.get("linkedin") or "").strip() or None,
             "reason": str(lead.get("source_keyword") or "").strip() or None,
             "profile_text": str(lead.get("description") or "").strip() or None,
+            "last_seen_at": last_seen_at,
             "evidence": _evidence(lead),
         })
 
-    canonical_records = json.dumps(records, ensure_ascii=False, sort_keys=True)
     return {
         "tenant_id": tenant_id,
         "source_scope": source_scope,
-        "idempotency_key": "hunt:" + _stable_id(hunt_id, canonical_records),
+        "idempotency_key": _idempotency_key(hunt_id),
         "records": records,
     }
 
@@ -121,6 +154,7 @@ async def push_hunt_run(
         result.get("leads", []) if isinstance(result.get("leads"), list) else [],
         tenant_id=settings.factsales_tenant_id,
         source_scope=settings.factsales_hunt_source_scope,
+        last_seen_at=str(hunt.get("completed_at") or "").strip() or None,
     )
     async with httpx.AsyncClient(
         transport=transport,
@@ -128,6 +162,7 @@ async def push_hunt_run(
         headers={
             "Content-Type": "application/json",
             "X-Internal-Token": settings.factsales_hunt_internal_token,
+            "Idempotency-Key": _idempotency_key(hunt_id),
         },
     ) as client:
         response = await client.post(settings.factsales_hunt_webhook_url, json=payload)
@@ -144,6 +179,18 @@ async def publish_hunt_run(
     """Publish and persist a delivery marker without failing the hunt."""
     try:
         result = await push_hunt_run(hunt_id, hunt, transport=transport)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 409:
+            # Same run already delivered (replay/resume): the key is the run id,
+            # so this is "already in", not a failure.
+            hunt["factsales_push_status"] = "duplicate"
+            hunt.pop("factsales_push_error", None)
+            logger.info("[Hunt %s] FactSales already delivered (409 replay)", hunt_id[:8])
+            return "duplicate"
+        hunt["factsales_push_status"] = "failed"
+        hunt["factsales_push_error"] = str(exc)[:1000]
+        logger.error("[Hunt %s] FactSales push failed: %s", hunt_id[:8], exc)
+        return "failed"
     except Exception as exc:
         hunt["factsales_push_status"] = "failed"
         hunt["factsales_push_error"] = str(exc)[:1000]
